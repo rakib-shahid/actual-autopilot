@@ -39,7 +39,8 @@ The container serves a small page on port 8080 (`WEB_PORT`; `0` turns it off):
 
 - **Header:** when the last run finished (and whether it had errors), when the next one is, and **Scan now**.
 - **To check:** one list of what needs your eyes: transactions Gemini wasn't sure how to categorize (marked *Needs category*, with its guess selected, how sure it was and why), then transactions autopilot added or annotated in the last 30 days (marked *New*). Set the category and notes and press **Done** (or Enter in the notes box); the row is saved to Actual and leaves the list for good. **Skip** leaves a *Needs category* row uncategorized (it gets `#review-skipped` so Gemini doesn't try again). **Mark all done** clears the list with what's shown.
-- **Export:** download a CSV or summary for a period (see Exports below).
+- **Settings:** switches that are saved in `/data` and override the env vars until changed again: **Write to Actual** (off = `DRY_RUN`: scans still read emails and match them to your transactions, but nothing is saved), **Read bank emails** (`EMAIL_INGEST`), **Categorize with Gemini** (`CATEGORIZE`), **Daily export email**, and **Answer "autopilot:" emails** (`EMAIL_REQUESTS`). A switch you never touched follows its env var.
+- **Export:** download a CSV, JSON or summary for a period, optionally only some categories (or whole groups), one account, or payees containing some text. **Email now** sends it to you; **Use for daily email** makes it what the morning email holds (see Exports below).
 - **Activity:** the recent log lines.
 
 There is no login unless you set `WEB_PASSWORD` (any username). Don't expose the page outside your network without one.
@@ -50,13 +51,15 @@ Every transaction in a date range as CSV (date, account, payee, transfer, catego
 
 Periods: `mtd` (default), `last-month`, `ytd`, `last-year`, `last-30` (any number of days), a month like `2026-09`, or `from`/`to` dates.
 
+Filters (all optional, comma-separated, any case): `category` (a category name, its group to take the whole group, `Group / Name`, or `uncategorized`), `account`, and `payee` (part of the payee name). The summary then covers only those rows, names the filters, and adds income and spending per month.
+
 **From the web page or your network:** the Export panel, or
-`/api/export.csv?period=last-month`, `/api/export.json?from=2026-09-01&to=2026-09-30`, `/api/summary?period=ytd`.
+`/api/export.csv?period=last-month`, `/api/export.json?from=2026-09-01&to=2026-09-30`, `/api/summary?period=ytd&category=Wants,Groceries&account=Chase`.
 
 **By email, for anything that can read your Gmail but can't reach your network** (a phone, a cloud AI assistant with a Gmail connector):
 
-- Every morning (`EXPORT_EMAIL_SCHEDULE`, default 6:30) the app emails you month to date (on the 1st, all of last month). Subject `[autopilot] Export <from> to <to> (...)`; the summary and the CSV are in the body between `----- BEGIN CSV -----` and `----- END CSV -----`, and attached.
-- Send yourself an email with a subject like `autopilot: export last-month`, `autopilot: export 2026-09-01 2026-09-30`, `autopilot: summary ytd`, `autopilot: scan` or `autopilot: status`, and the app replies in the same thread within `REQUEST_POLL_MINUTES`. Only mail in your Sent folder counts, so nobody else can send it commands.
+- Every morning (`EXPORT_EMAIL_SCHEDULE`, default 6:30) the app emails you month to date (on the 1st, all of last month), or whatever the web page's **Use for daily email** saved, e.g. the last 30 days of one category group. Subject `[autopilot] Export <from> to <to> (...)`; the summary and the CSV are in the body between `----- BEGIN CSV -----` and `----- END CSV -----`, and attached.
+- Send yourself an email with a subject like `autopilot: export last-month`, `autopilot: export 2026-09-01 2026-09-30`, `autopilot: export ytd category=Eating Out, Groceries account=Chase`, `autopilot: summary ytd`, `autopilot: scan` or `autopilot: status`, and the app replies in the same thread within `REQUEST_POLL_MINUTES`. Only mail in your Sent folder counts, so nobody else can send it commands.
 - The app's emails and your requests get the `Autopilot` label and are archived, so they don't fill the inbox. Gmail search: `label:autopilot subject:"[autopilot] Export"`.
 
 ## Gemini free tier
@@ -107,12 +110,12 @@ The container runs as uid 1000, so the import, done, and backup folders on the h
 | `BACKUP_KEEP` | `30` | number of backups to keep |
 | `WEB_PORT` | `8080` | web page port; `0` = off |
 | `WEB_PASSWORD` | | require this password for the web page |
-| `EXPORT_EMAIL_SCHEDULE` | `30 6 * * *` | cron for the daily export email; `off` = none |
+| `EXPORT_EMAIL_SCHEDULE` | `30 6 * * *` | cron for the daily export email; `off` = the web page's switch starts off |
 | `EMAIL_REQUESTS` | `true` | answer `autopilot: ...` emails you send yourself |
 | `REQUEST_POLL_MINUTES` | `5` | how often to check for those |
 | `EXPORT_LABEL` | `Autopilot` | Gmail label for the app's own emails |
 | `GMAIL_SENT_MAILBOX` | `[Gmail]/Sent Mail` | where requests are read from (change if Gmail isn't in English) |
-| `DRY_RUN` | `true` | nothing is written to Actual and files stay in the drop folder; every email in `LOOKBACK_DAYS` is re-checked (cached Gemini answers are reused) and the run ends with a "Dry-run preview" listing each row it would create (`[new]`) or the existing row it matched and the notes it would write (`[exists]`) |
+| `DRY_RUN` | `true` | the web page's **Write to Actual** switch overrides this once changed there. Nothing is written to Actual and files stay in the drop folder; every email in `LOOKBACK_DAYS` is re-checked (cached Gemini answers are reused) and the run ends with a "Dry-run preview" listing each row it would create (`[new]`) or the existing row it matched and the notes it would write (`[exists]`) |
 | `SCHEDULE` | `0 */2 * * *` | cron |
 | `RUN_ONCE` | `false` | run one pass and exit |
 | `TZ` | `America/New_York` | |
