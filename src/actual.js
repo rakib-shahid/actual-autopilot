@@ -3,10 +3,13 @@ import { detailsNote, tagNotes } from './receipts.js';
 import { DAY_MS } from './dedupe.js';
 
 let internal = null;
+// Set while the budget is open with writes off: nothing may change in Actual.
+let readOnly = false;
 
 // A connection blip (the server restarting, the network not up yet right after
 // the container starts) shouldn't cost a whole scheduled run, so retry a few times.
-export async function openBudget({ serverURL, password, syncId, e2ePassword, dataDir }, { attempts = 4, delayMs = 30_000 } = {}) {
+export async function openBudget({ serverURL, password, syncId, e2ePassword, dataDir }, { attempts = 4, delayMs = 30_000, readOnly: ro = false } = {}) {
+  readOnly = ro;
   for (let attempt = 1; ; attempt++) {
     try {
       internal = await api.init({ serverURL, password, dataDir });
@@ -27,7 +30,7 @@ export async function openBudget({ serverURL, password, syncId, e2ePassword, dat
 export async function closeBudget() {
   if (!internal) return;
   try {
-    await api.sync();
+    if (!readOnly) await api.sync();
   } finally {
     internal = null;
     await api.shutdown().catch(() => {});
@@ -155,8 +158,12 @@ export async function accountBalances(accounts) {
 // an un-awaited promise), so a shutdown right after it can drop the change.
 // Calling the batch handler directly waits for the write.
 export async function updateFields(id, fields) {
+  if (readOnly) throw new Error('Writing to Actual is off');
   await internal.send('transactions-batch-update', { updated: [{ id, ...fields }] });
 }
+
+// Writes off means Actual only previews the import (matches, no new rows or payees).
+export const importTransactions = (accountId, txns) => api.importTransactions(accountId, txns, { dryRun: readOnly });
 
 export const toCents = (amount) => api.utils.amountToInteger(amount);
 export const formatAmount =(cents) => api.utils.integerToAmount(cents).toFixed(2);

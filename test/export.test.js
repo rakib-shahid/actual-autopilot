@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { resolveRange, buildRows, toCsv, summarize, parseRequest } from '../src/export.js';
+import { resolveRange, buildRows, toCsv, summarize, parseRequest, filterRows } from '../src/export.js';
 
 test('date ranges: periods, months and custom ranges', () => {
   const today = '2026-10-07';
@@ -86,4 +86,35 @@ test('money moved to savings counts as saved, not spent', () => {
   assert.equal(s.saved, '2000.00');
   assert.equal(s.net, '990.00');
   assert.deepEqual(s.top_payees, [{ name: 'DoorDash', amount: '10.00' }]);
+});
+
+test('filters: categories by name or group, accounts, payees', () => {
+  const lk = { ...lookups, categories: [...lookups.categories, { id: 'sub', name: '📅 Subscriptions', group: 'Wants' }] };
+  const rows = buildRows([...txns, { id: 't5', date: '2026-10-07', accountName: 'Checking', payee: 'p1', category: 'sub', amount: -999 }], lk);
+  const ids = (f) => filterRows(rows, f).map((r) => r.id);
+  assert.deepEqual(ids({}), ['t1', 't2', 't3', 't4', 't5']);
+  assert.deepEqual(ids({ category: 'eating out' }), ['t2']);
+  assert.deepEqual(ids({ category: 'Wants' }), ['t2', 't5']);
+  assert.deepEqual(ids({ category: 'subscriptions, Income / Paycheck' }), ['t1', 't5']);
+  assert.deepEqual(ids({ category: 'uncategorized' }), ['t3', 't4']);
+  assert.deepEqual(ids({ account: 'credit card' }), ['t2', 't4']);
+  assert.deepEqual(ids({ payee: 'door', account: 'Checking' }), ['t5']);
+  assert.deepEqual(ids({ payee: 'credit' }), ['t3']);
+});
+
+test('summary breaks totals down by month and names its filters', () => {
+  const rows = buildRows([...txns, { id: 'n', date: '2026-11-02', accountName: 'Credit Card', payee: 'p1', category: 'food', amount: -500 }], lookups);
+  const s = summarize(rows, { range: { from: '2026-10-01', to: '2026-11-30', label: 'x' }, filters: 'category=Wants' });
+  assert.deepEqual(s.by_month, [{ month: '2026-10', income: '2500.00', spending: '25.45' }, { month: '2026-11', income: '0.00', spending: '5.00' }]);
+  assert.equal(s.filters, 'category=Wants');
+});
+
+test('email request filters', () => {
+  assert.deepEqual(parseRequest('autopilot: export ytd category=Eating Out, Groceries account=Chase Credit'), {
+    command: 'export', params: { period: 'ytd', category: 'Eating Out, Groceries', account: 'Chase Credit' },
+  });
+  assert.deepEqual(parseRequest('autopilot: summary 2026-09-01 2026-09-30 payee=amazon'), {
+    command: 'summary', params: { from: '2026-09-01', to: '2026-09-30', payee: 'amazon' },
+  });
+  assert.deepEqual(parseRequest('autopilot: export category=Wants'), { command: 'export', params: { category: 'Wants' } });
 });

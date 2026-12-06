@@ -2,7 +2,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { toCsv } from './export.js';
+import { toCsv, exportParams } from './export.js';
 
 // A small built-in web page: run status, "Scan now", the review list and recent
 // log lines. No framework, one static HTML file plus a JSON API.
@@ -65,8 +65,27 @@ export function startWebServer({ port, password, publicDir, api, log }) {
         const started = api.scan();
         return send(res, started ? 202 : 409, { started, status: api.status() });
       }
+      if (req.method === 'GET' && url.pathname === '/api/settings') return send(res, 200, api.settings());
+      if (req.method === 'POST' && url.pathname === '/api/settings') {
+        const body = await readJson(req);
+        try {
+          return send(res, 200, api.saveSettings(body));
+        } catch (err) {
+          if (err instanceof TypeError || err instanceof RangeError) return send(res, 400, { error: err.message });
+          throw err;
+        }
+      }
+      if (req.method === 'POST' && url.pathname === '/api/export/email') {
+        try {
+          await api.emailExport(exportParams(url.searchParams));
+        } catch (err) {
+          if (err instanceof RangeError) return send(res, 400, { error: err.message });
+          throw err;
+        }
+        return send(res, 202, { sent: true });
+      }
       if (req.method === 'GET' && ['/api/export.csv', '/api/export.json', '/api/summary'].includes(url.pathname)) {
-        const params = Object.fromEntries(['period', 'from', 'to'].map((k) => [k, url.searchParams.get(k) || undefined]));
+        const params = exportParams(url.searchParams);
         let data;
         try {
           data = await api.export(params);

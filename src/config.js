@@ -51,7 +51,11 @@ export function loadConfig() {
     exports: {
       // Emails you a CSV + summary of month-to-date transactions (last month's on
       // the 1st). "off" turns it off.
-      schedule: process.env.EXPORT_EMAIL_SCHEDULE || '30 6 * * *',
+      // "off" only sets the web page's switch off, so it can still be turned on there.
+      daily: process.env.EXPORT_EMAIL_SCHEDULE !== 'off',
+      schedule: [undefined, '', 'off'].includes(process.env.EXPORT_EMAIL_SCHEDULE) ? '30 6 * * *' : process.env.EXPORT_EMAIL_SCHEDULE,
+      // What the daily email holds, as export query params ("" = month to date, last month on the 1st).
+      query: '',
       // Answer "autopilot: export ..." emails you send yourself.
       requests: bool('EMAIL_REQUESTS', true),
       pollMinutes: num('REQUEST_POLL_MINUTES', 5),

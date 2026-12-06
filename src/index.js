@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import cron from 'node-cron';
 import * as api from '@actual-app/api';
 import { loadConfig } from './config.js';
@@ -31,8 +31,10 @@ import {
   formatAmount,
   allTransactions,
   accountBalances,
+  importTransactions,
 } from './actual.js';
-import { resolveRange, buildRows, toCsv, summarize, summaryText, REQUEST_HELP } from './export.js';
+import { resolveRange, buildRows, toCsv, summarize, summaryText, filterRows, describeFilters, listParam, exportParams, REQUEST_HELP } from './export.js';
+import { loadSettings, saveSettings, applySettings, settingsView } from './settings.js';
 import { fetchRequests, sendToSelf, fileAway } from './mail.js';
 
 captureLogs();
@@ -51,7 +53,7 @@ async function importIntoAccount(config, account, txns, { order = null, run = nu
   if (!config.dryRun) {
     for (const a of plan.attach) await updateFields(a.id, { imported_id: a.imported_id, cleared: true });
   }
-  const result = plan.add.length ? await api.importTransactions(account.id, plan.add, { dryRun: config.dryRun }) : { added: [], updated: [] };
+  const result = plan.add.length ? await importTransactions(account.id, plan.add) : { added: [], updated: [] };
   if (result.errors?.length) log('    errors:', result.errors.map((e) => e.message).join('; '));
   return { plan, result };
 }
@@ -386,9 +388,10 @@ function withBudgetLock(fn) {
   return next;
 }
 
-async function withOpenBudget(config, fn) {
+// readOnly: nothing can change in Actual (always so with writes off).
+async function withOpenBudget(config, fn, { readOnly = config.dryRun } = {}) {
   return withBudgetLock(async () => {
-    await openBudget(config.actual);
+    await openBudget(config.actual, { readOnly: readOnly || config.dryRun });
     try {
       return await fn();
     } finally {
@@ -412,14 +415,14 @@ async function step(name, fn) {
   }
 }
 
-async function runOnce(config, { emails = true, trigger = 'schedule' } = {}) {
+export async function runOnce(config, { emails = true, trigger = 'schedule' } = {}) {
   if (running) {
     log('Previous run still going, skipping');
     return;
   }
   running = true;
   const run = { trigger, startedAt: new Date().toISOString(), finishedAt: null, ok: false };
-  log(`Run started${trigger === 'web' ? ' (from web page)' : ''}${config.dryRun ? ' (DRY_RUN: nothing will be written to Actual)' : ''}`);
+  log(`Run started${trigger === 'web' ? ' (from web page)' : ''}${config.dryRun ? ' (writing to Actual is off: nothing will be saved)' : ''}`);
   try {
     await withOpenBudget(config, async () => {
       const state = loadState(config.actual.dataDir);
@@ -492,14 +495,14 @@ async function listInbox(config) {
       reason: kind === 'review' ? state.reviews[t.id]?.reason ?? '' : '',
     });
     const items = [...review.map((t) => item(t, 'review')), ...added.map((t) => item(t, 'new'))].slice(0, 300);
-    return { items, categories, dryRun: config.dryRun };
-  });
+    return { items, categories, accounts: lookups.accounts.map((a) => a.name), dryRun: config.dryRun };
+  }, { readOnly: true });
 }
 
 // updates: [{ id, category_id, notes, skip }]. Saves category and notes (your
 // text, then #autopilot) and marks the row done so it leaves the list. A row
 // waiting for a category needs one, or skip.
-async function saveInbox(config, updates) {
+export async function saveInbox(config, updates) {
   if (config.dryRun) return { saved: 0, dryRun: true };
   return withOpenBudget(config, async () => {
     const state = loadState(config.actual.dataDir);
@@ -536,21 +539,25 @@ async function saveInbox(config, updates) {
 
 const today = (config) => new Date().toLocaleDateString('en-CA', { timeZone: config.timezone });
 
-// Every transaction in the range plus a summary. Read-only, so it works in dry run too.
-async function exportData(config, params) {
+// Every transaction in the range (only the category/account/payee filters' if
+// given), plus a summary. Read-only, so it works with writes off too.
+export async function exportData(config, params) {
   const range = resolveRange(params, today(config));
   return withOpenBudget(config, async () => {
     const lookups = await loadLookups();
     const txns = await allTransactions(lookups.accounts, range.from, range.to);
-    const rows = buildRows(txns, lookups);
+    const rows = filterRows(buildRows(txns, lookups), params);
     const recent = await recentTransactions(lookups.accounts, daysAgo(config.categorize.historyDays), isoDate(new Date()));
+    const accounts = listParam(params.account);
+    const balances = (await accountBalances(lookups.accounts)).filter((b) => !accounts.length || accounts.includes(listParam(b.account)[0]));
     const summary = summarize(rows, {
       range,
-      balances: await accountBalances(lookups.accounts),
+      balances,
       pendingReview: recent.filter((t) => isPendingReview(t.notes)).length,
+      filters: describeFilters(params),
     });
     return { range, rows, summary };
-  });
+  }, { readOnly: true });
 }
 
 // Long enough for a few months of transactions; past that the attachment has them all.
@@ -559,6 +566,7 @@ const INLINE_ROWS = 1500;
 async function emailExport(config, params, { inReplyTo, csv = true } = {}) {
   const { range, rows, summary } = await exportData(config, params);
   const name = `transactions-${range.from}-to-${range.to}`;
+  const only = summary.filters ? `, ${summary.filters}` : '';
   const inline = rows.length <= INLINE_ROWS;
   const text = [
     `Actual Autopilot ${csv ? 'export' : 'summary'}: ${range.from} to ${range.to} (${range.label})`,
@@ -573,7 +581,7 @@ async function emailExport(config, params, { inReplyTo, csv = true } = {}) {
   await sendToSelf(
     { ...config.gmail, label: config.exports.label },
     {
-      subject: `[autopilot] ${csv ? 'Export' : 'Summary'} ${range.from} to ${range.to} (${range.label})`,
+      subject: `[autopilot] ${csv ? 'Export' : 'Summary'} ${range.from} to ${range.to} (${range.label}${only})`,
       text,
       inReplyTo,
       attachments: [
@@ -585,13 +593,13 @@ async function emailExport(config, params, { inReplyTo, csv = true } = {}) {
   log(`Emailed ${csv ? 'export' : 'summary'} ${range.from} to ${range.to}: ${rows.length} row(s)`);
 }
 
-function statusText(task) {
+function statusText(config, task) {
   const r = lastRun;
   return [
     `Running now: ${running ? 'yes' : 'no'}`,
     `Last run: ${r ? `${r.startedAt} (${r.trigger}), ${r.ok ? 'ok' : 'had errors'}` : 'none since the container started'}`,
     `Next run: ${task?.getNextRun()?.toISOString() ?? 'unknown'}`,
-    `Dry run: ${config.dryRun ? 'yes' : 'no'}`,
+    `Writing to Actual: ${config.dryRun ? 'off' : 'on'}`,
     '',
     'Recent log:',
     ...recentLogs().slice(-40),
@@ -600,6 +608,7 @@ function statusText(task) {
 
 // Answers "autopilot: ..." emails you sent yourself.
 async function answerRequests(config, task) {
+  if (!config.exports.requests) return;
   const state = loadState(config.actual.dataDir);
   const requests = (await fetchRequests(config.gmail)).filter((r) => r.messageId && !state.requests[r.messageId]);
   for (const r of requests) {
@@ -611,7 +620,7 @@ async function answerRequests(config, task) {
         const started = !running;
         if (started) runOnce(config, { trigger: 'email' });
         await reply('Scan', started ? 'Scan started. Send "autopilot: status" in a few minutes for the result.' : 'A run is already going.');
-      } else if (r.command === 'status') await reply('Status', statusText(task));
+      } else if (r.command === 'status') await reply('Status', statusText(config, task));
       else await reply('Help', `${r.unknown ? `Unknown command "${r.unknown}".\n\n` : ''}${REQUEST_HELP}`);
     } catch (err) {
       log(`Email request "${r.subject}" failed:`, err?.message ?? err);
@@ -639,18 +648,28 @@ function checkFolder(label, dir) {
   return true;
 }
 
-const config = loadConfig();
-fs.mkdirSync(config.actual.dataDir, { recursive: true });
-const watchImports = checkFolder('Import folder', config.files.importDir);
-if (watchImports) checkFolder('Done folder', config.files.doneDir);
-checkFolder('Backup folder', config.backup.dir);
+async function main() {
+  const base = loadConfig();
+  fs.mkdirSync(base.actual.dataDir, { recursive: true });
+  // The env vars plus the switches saved from the web page, read fresh each time.
+  const current = () => applySettings(base, loadSettings(base.actual.dataDir));
+  const config = current();
+  log(`Writing to Actual is ${config.dryRun ? 'OFF (scans only preview)' : 'ON'}`);
+  const watchImports = checkFolder('Import folder', config.files.importDir);
+  if (watchImports) checkFolder('Done folder', config.files.doneDir);
+  checkFolder('Backup folder', config.backup.dir);
 
-if (config.runOnce) {
-  await runOnce(config);
-} else {
+  if (config.runOnce) {
+    await runOnce(config);
+    return;
+  }
   if (!cron.validate(config.schedule)) throw new Error(`Invalid SCHEDULE "${config.schedule}"`);
   log(`Scheduling "${config.schedule}" (${config.timezone})`);
-  const task = cron.schedule(config.schedule, () => runOnce(config), { timezone: config.timezone });
+  const task = cron.schedule(config.schedule, () => runOnce(current()), { timezone: config.timezone });
+
+  const mailReady = config.gmail.user && config.gmail.appPassword;
+  // Month to date, except on the 1st, when last month is the useful one.
+  const dailyParams = (c) => (c.exports.query ? exportParams(new URLSearchParams(c.exports.query)) : { period: today(c).endsWith('-01') ? 'last-month' : 'mtd' });
 
   if (config.web.port > 0) {
     startWebServer({
@@ -665,44 +684,55 @@ if (config.runOnce) {
           nextRun: task.getNextRun()?.toISOString() ?? null,
           schedule: config.schedule,
           timezone: config.timezone,
-          dryRun: config.dryRun,
+          dryRun: current().dryRun,
           logs: recentLogs(),
         }),
-        export: (params) => exportData(config, params),
+        export: (params) => exportData(current(), params),
+        emailExport: (params) => {
+          if (!mailReady) throw new RangeError('GMAIL_USER / GMAIL_APP_PASSWORD not set');
+          resolveRange(params, today(config));
+          emailExport(current(), params).catch((err) => log('Export email failed:', err?.message ?? err));
+        },
+        settings: () => settingsView(current()),
+        saveSettings: (patch) => {
+          if (typeof patch?.dailyExportQuery === 'string' && patch.dailyExportQuery) resolveRange(exportParams(new URLSearchParams(patch.dailyExportQuery)), today(config));
+          saveSettings(base.actual.dataDir, patch);
+          const now = settingsView(current());
+          log(`Web page: settings changed: ${Object.keys(patch).map((k) => `${k}=${JSON.stringify(now[k])}`).join(', ')}`);
+          return now;
+        },
         scan: () => {
           if (running) return false;
-          runOnce(config, { trigger: 'web' });
+          runOnce(current(), { trigger: 'web' });
           return true;
         },
-        inbox: () => listInbox(config),
-        saveInbox: (updates) => saveInbox(config, updates),
+        inbox: () => listInbox(current()),
+        saveInbox: (updates) => saveInbox(current(), updates),
       },
     });
   }
 
-  await runOnce(config, { trigger: 'startup' });
+  await runOnce(current(), { trigger: 'startup' });
 
-  const mailReady = config.gmail.enabled && config.gmail.user && config.gmail.appPassword;
-  if (mailReady && config.exports.schedule !== 'off') {
+  if (mailReady) {
     if (!cron.validate(config.exports.schedule)) throw new Error(`Invalid EXPORT_EMAIL_SCHEDULE "${config.exports.schedule}"`);
-    log(`Emailing exports on "${config.exports.schedule}"`);
+    log(`Export email schedule "${config.exports.schedule}" (${config.exports.daily ? 'on' : 'off'})`);
     cron.schedule(
       config.exports.schedule,
       () => {
-        // Month to date, except on the 1st, when last month is the useful one.
-        const period = today(config).endsWith('-01') ? 'last-month' : 'mtd';
-        emailExport(config, { period }).catch((err) => log('Export email failed:', err?.message ?? err));
+        const c = current();
+        if (c.exports.daily) emailExport(c, dailyParams(c)).catch((err) => log('Export email failed:', err?.message ?? err));
       },
       { timezone: config.timezone },
     );
   }
-  if (mailReady && config.exports.requests && config.exports.pollMinutes > 0) {
+  if (mailReady && config.exports.pollMinutes > 0) {
     let checking = false;
     const check = async () => {
       if (checking) return;
       checking = true;
       try {
-        await answerRequests(config, task);
+        await answerRequests(current(), task);
       } catch (err) {
         log('Email request check failed:', err?.message ?? err);
       } finally {
@@ -713,17 +743,21 @@ if (config.runOnce) {
     check();
   }
 
-  // Between scheduled runs, pick up new files within a few minutes. Not in dry
-  // run, where files stay put and would be re-read every few minutes.
-  if (watchImports && config.files.pollMinutes > 0 && !config.dryRun) {
+  // Between scheduled runs, pick up new files within a few minutes. Not with
+  // writes off, where files stay put and would be re-read every few minutes.
+  if (watchImports && config.files.pollMinutes > 0) {
     setInterval(() => {
+      if (current().dryRun) return;
       let pending = [];
       try {
         pending = listImportFiles(config.files.importDir);
       } catch (err) {
         log('Import folder check failed:', err?.message ?? err);
       }
-      if (pending.length && !running) runOnce(config, { emails: false, trigger: 'import folder' });
+      if (pending.length && !running) runOnce(current(), { emails: false, trigger: 'import folder' });
     }, config.files.pollMinutes * 60 * 1000);
   }
 }
+
+// Imported by tests without starting anything.
+if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) await main();

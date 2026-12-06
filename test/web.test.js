@@ -31,6 +31,16 @@ async function withServer(opts, fn) {
   const calls = [];
   const api = {
     status: () => ({ running: false, logs: [] }),
+    settings: () => ({ writeToActual: false }),
+    saveSettings: (patch) => {
+      if (typeof patch.writeToActual !== 'boolean') throw new TypeError('invalid setting');
+      calls.push(patch);
+      return { writeToActual: patch.writeToActual };
+    },
+    emailExport: async (params) => {
+      if (params.period === 'bad') throw new RangeError('unknown period');
+      calls.push({ emailed: params });
+    },
     scan: () => (calls.push('scan'), true),
     inbox: async () => ({ items: [], categories: [] }),
     saveInbox: async (u) => (calls.push(u), { saved: u.length }),
@@ -91,6 +101,20 @@ test('exports: CSV download, JSON and summary', async () => {
     assert.deepEqual(await (await fetch(base + '/api/summary?from=2026-10-01&to=2026-10-07')).json(), { spending: '1.00' });
     assert.equal((await (await fetch(base + '/api/export.json')).json()).transactions.length, 1);
     assert.equal((await fetch(base + '/api/export.csv?period=bad')).status, 400);
-    assert.deepEqual(calls[1], { period: undefined, from: '2026-10-01', to: '2026-10-07' });
+    assert.deepEqual(calls[1], { period: undefined, from: '2026-10-01', to: '2026-10-07', category: undefined, account: undefined, payee: undefined });
+    await fetch(base + '/api/export.json?period=ytd&category=Wants,Groceries&account=Chase');
+    assert.deepEqual(calls.at(-1), { period: 'ytd', from: undefined, to: undefined, category: 'Wants,Groceries', account: 'Chase', payee: undefined });
+  });
+});
+
+test('settings and email-now endpoints', async () => {
+  await withServer({}, async (base, calls) => {
+    assert.deepEqual(await (await fetch(base + '/api/settings')).json(), { writeToActual: false });
+    const res = await fetch(base + '/api/settings', { method: 'POST', body: JSON.stringify({ writeToActual: true }) });
+    assert.deepEqual(await res.json(), { writeToActual: true });
+    assert.equal((await fetch(base + '/api/settings', { method: 'POST', body: '{"writeToActual":"yes"}' })).status, 400);
+    assert.equal((await fetch(base + '/api/export/email?period=last-30&payee=amazon', { method: 'POST' })).status, 202);
+    assert.equal((await fetch(base + '/api/export/email?period=bad', { method: 'POST' })).status, 400);
+    assert.deepEqual(calls, [{ writeToActual: true }, { emailed: { period: 'last-30', from: undefined, to: undefined, category: undefined, account: undefined, payee: 'amazon' } }]);
   });
 });

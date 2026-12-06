@@ -60,6 +60,10 @@
   details.panel > summary::before { content: '▸'; color: var(--muted); transition: transform .15s; }
   details.panel[open] > summary::before { transform: rotate(90deg); }
   pre { margin: 12px 0 0; max-height: 360px; overflow: auto; font: 12px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; white-space: pre-wrap; word-break: break-word; }
+  .toggles { display: grid; gap: 10px; margin-top: 12px; }
+  .toggles label { display: flex; align-items: center; gap: 10px; }
+  .toggles input { width: 18px; height: 18px; accent-color: var(--accent); }
+  select[multiple] { min-width: 220px; }
   .toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); background: var(--text); color: var(--bg); padding: 8px 14px; border-radius: 8px; font-size: 14px; opacity: 0; transition: opacity .2s; pointer-events: none; }
   .toast.show { opacity: 1; }
   @media (max-width: 640px) { .edit { grid-template-columns: 1fr 1fr; } .edit input { grid-column: 1 / -1; order: -1; } }
@@ -73,7 +77,7 @@
     <button class="primary" id="scan">Scan now</button>
   </header>
 
-  <div class="banner" id="dryBanner" hidden>Dry run is on: scans only show what they would do, and changes here can't be saved. Set DRY_RUN=false to go live.</div>
+  <div class="banner" id="dryBanner" hidden>Writing to Actual is off: scans read emails and match them to your transactions, but nothing is saved to Actual.</div>
 
   <section class="panel">
     <div class="row">
@@ -85,9 +89,19 @@
     <div id="list"><div class="empty">Loading from Actual…</div></div>
   </section>
 
+  <details class="panel" id="settingsBox">
+    <summary>Settings</summary>
+    <div class="toggles">
+      <label><input type="checkbox" data-setting="writeToActual"> Write to Actual</label>
+      <label><input type="checkbox" data-setting="emailIngest"> Read bank emails</label>
+      <label><input type="checkbox" data-setting="categorize"> Categorize with Gemini</label>
+      <label><input type="checkbox" data-setting="dailyExport"> Daily export email <span class="small muted" id="dailyQuery"></span> <button class="link small" id="dailyReset" hidden>Reset</button></label>
+      <label><input type="checkbox" data-setting="emailRequests"> Answer “autopilot:” emails</label>
+    </div>
+  </details>
+
   <details class="panel" id="exportBox">
     <summary>Export</summary>
-    <p class="small muted" style="margin:8px 0 0">Every transaction in a date range as CSV, plus totals by category and account balances.</p>
     <div class="row" style="margin-top:10px">
       <select id="exPeriod" aria-label="Period">
         <option value="mtd">Month to date</option>
@@ -99,8 +113,18 @@
       </select>
       <input type="date" id="exFrom" aria-label="From" hidden>
       <input type="date" id="exTo" aria-label="To" hidden>
+      <select id="exAccount" aria-label="Account"><option value="">All accounts</option></select>
+      <input id="exPayee" aria-label="Payee contains" placeholder="Payee">
+    </div>
+    <div class="row" style="margin-top:10px; align-items:flex-start">
+      <select id="exCategory" multiple size="6" aria-label="Categories (none selected = all)"></select>
+    </div>
+    <div class="row" style="margin-top:10px">
       <a class="button primary" id="exCsv" href="#">Download CSV</a>
+      <a class="button" id="exJson" href="#" target="_blank" rel="noopener">JSON</a>
       <a class="button" id="exSummary" href="#" target="_blank" rel="noopener">Summary</a>
+      <button id="exEmail">Email now</button>
+      <button id="exDaily">Use for daily email</button>
     </div>
   </details>
 
@@ -170,6 +194,7 @@ async function loadInbox() {
   try {
     inbox = await api('/api/inbox');
     render();
+    fillExportChoices();
   } catch (e) {
     $('list').innerHTML = `<div class="empty">Couldn't load from Actual: ${esc(e.message)}</div>`;
   } finally {
@@ -297,16 +322,68 @@ function exportQuery() {
   const period = $('exPeriod').value;
   const custom = period === 'custom';
   $('exFrom').hidden = $('exTo').hidden = !custom;
-  if (!custom) return `period=${period}`;
-  return new URLSearchParams({ ...($('exFrom').value && { from: $('exFrom').value }), ...($('exTo').value && { to: $('exTo').value }) }).toString();
+  const q = new URLSearchParams(custom ? { ...($('exFrom').value && { from: $('exFrom').value }), ...($('exTo').value && { to: $('exTo').value }) } : { period });
+  const cats = [...$('exCategory').selectedOptions].map((o) => o.value);
+  if (cats.length) q.set('category', cats.join(','));
+  if ($('exAccount').value) q.set('account', $('exAccount').value);
+  if ($('exPayee').value.trim()) q.set('payee', $('exPayee').value.trim());
+  return q.toString();
 }
 function updateExportLinks() {
   const q = exportQuery();
   $('exCsv').href = `/api/export.csv?${q}`;
+  $('exJson').href = `/api/export.json?${q}`;
   $('exSummary').href = `/api/summary?${q}`;
 }
-['exPeriod', 'exFrom', 'exTo'].forEach((id) => $(id).addEventListener('change', updateExportLinks));
+// Category and account choices come with the To check list.
+function fillExportChoices() {
+  const keep = new Set([...$('exCategory').selectedOptions].map((o) => o.value));
+  const groups = new Map();
+  for (const c of inbox.categories) {
+    const g = c.label.split(' / ')[0];
+    groups.set(g, [...(groups.get(g) ?? []), c.label]);
+  }
+  const opt = (v, text) => `<option value="${esc(v)}"${keep.has(v) ? ' selected' : ''}>${esc(text)}</option>`;
+  $('exCategory').innerHTML = opt('uncategorized', 'Uncategorized') +
+    [...groups].map(([g, labels]) => `<optgroup label="${esc(g)}">${opt(g, `All of ${g}`)}${labels.map((l) => opt(l, l.slice(g.length + 3))).join('')}</optgroup>`).join('');
+  const acct = $('exAccount').value;
+  $('exAccount').innerHTML = '<option value="">All accounts</option>' + (inbox.accounts ?? []).map((a) => `<option${a === acct ? ' selected' : ''}>${esc(a)}</option>`).join('');
+}
+['exPeriod', 'exFrom', 'exTo', 'exCategory', 'exAccount', 'exPayee'].forEach((id) => $(id).addEventListener('input', updateExportLinks));
+$('exPeriod').addEventListener('change', updateExportLinks);
+
+$('exEmail').addEventListener('click', async () => {
+  const res = await api(`/api/export/email?${exportQuery()}`, { method: 'POST' }).catch((e) => ({ error: e.message }));
+  toast(res.error ? `Failed: ${res.error}` : 'Sending to your inbox');
+});
+
+let settings = {};
+const describeQuery = (q) => q ? `(${[...new URLSearchParams(q)].map(([k, v]) => (k === 'period' ? v : `${k} ${v}`)).join(' · ')})` : '(month to date)';
+function renderSettings() {
+  document.querySelectorAll('[data-setting]').forEach((el) => (el.checked = !!settings[el.dataset.setting]));
+  $('dailyQuery').textContent = describeQuery(settings.dailyExportQuery);
+  $('dailyReset').hidden = !settings.dailyExportQuery;
+}
+async function saveSetting(patch) {
+  try {
+    settings = await api('/api/settings', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(patch) });
+    toast('Saved');
+  } catch (e) {
+    toast(`Couldn't save: ${e.message}`);
+  }
+  renderSettings();
+  if ('writeToActual' in patch) { loadStatus(); loadInbox(); }
+}
+document.querySelectorAll('[data-setting]').forEach((el) => el.addEventListener('change', () => {
+  const key = el.dataset.setting;
+  if (key === 'writeToActual' && el.checked && !confirm('Turn on writing to Actual? Scans will add transactions, notes and categories.')) return (el.checked = false);
+  saveSetting({ [key]: el.checked });
+}));
+$('exDaily').addEventListener('click', () => saveSetting({ dailyExportQuery: exportQuery() }));
+$('dailyReset').addEventListener('click', (e) => { e.preventDefault(); saveSetting({ dailyExportQuery: '' }); });
+
 updateExportLinks();
+api('/api/settings').then((s) => { settings = s; renderSettings(); }).catch(() => {});
 loadStatus();
 loadInbox();
 </script>

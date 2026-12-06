@@ -63,6 +63,33 @@ export function buildRows(txns, lookups) {
     .sort((a, b) => a.date.localeCompare(b.date) || a.account.localeCompare(b.account));
 }
 
+// Export query params, from the web page, an email request or the daily email setting.
+export const EXPORT_PARAMS = ['period', 'from', 'to', 'category', 'account', 'payee'];
+export const exportParams = (searchParams) => Object.fromEntries(EXPORT_PARAMS.map((k) => [k, searchParams.get(k) || undefined]));
+
+// Lowercase, no emoji or punctuation, so "subscriptions" finds "📅 Subscriptions".
+const norm = (s) => String(s ?? '').toLowerCase().replace(/[^\p{L}\p{N}/ ]/gu, '').replace(/\s+/g, ' ').trim();
+export const listParam = (s) => (s ?? '').split(',').map(norm).filter(Boolean);
+
+// category, account, payee: comma-separated, any case. A category matches its
+// name, its group, or "Group / Name"; "uncategorized" matches rows without one.
+// payee matches part of the payee or transfer account name.
+export function filterRows(rows, { category, account, payee } = {}) {
+  const cats = listParam(category);
+  const accts = listParam(account);
+  const payees = listParam(payee);
+  return rows.filter((r) => {
+    const names = [r.category, r.category_group, `${r.category_group} / ${r.category}`].map(norm);
+    if (cats.length && !cats.some((c) => (c === 'uncategorized' ? !r.category : r.category && names.includes(c)))) return false;
+    if (accts.length && !accts.includes(norm(r.account))) return false;
+    if (payees.length && !payees.some((p) => norm(`${r.payee} ${r.transfer}`).includes(p))) return false;
+    return true;
+  });
+}
+
+export const describeFilters = (params = {}) =>
+  ['category', 'account', 'payee'].filter((k) => params[k]).map((k) => `${k}=${params[k]}`).join('; ');
+
 export const CSV_COLUMNS = ['date', 'account', 'payee', 'transfer', 'category_group', 'category', 'amount', 'notes', 'cleared', 'offbudget', 'id'];
 
 const csvCell = (v) => {
@@ -84,7 +111,9 @@ const dollars = (c) => (c / 100).toFixed(2);
 // saved rather than spent. balances: [{ account, balance (cents), offbudget }].
 const SAVINGS_GROUP = /saving|invest/i;
 
-export function summarize(rows, { range, balances = [], pendingReview = 0 }) {
+export function summarize(rows, { range, balances = [], pendingReview = 0, filters = '' }) {
+  const byMonth = new Map();
+  const month = (r) => byMonth.get(r.date.slice(0, 7)) ?? byMonth.set(r.date.slice(0, 7), { income: 0, spending: 0 }).get(r.date.slice(0, 7));
   let income = 0;
   let spending = 0;
   let saved = 0;
@@ -95,8 +124,10 @@ export function summarize(rows, { range, balances = [], pendingReview = 0 }) {
     if ((r.transfer && !r.category) || r.offbudget === 'yes') continue;
     const c = cents(r.amount);
     const incomeRow = c > 0 && (!r.category || /income/i.test(r.category_group));
-    if (incomeRow) income += c;
-    else {
+    if (incomeRow) {
+      income += c;
+      month(r).income += c;
+    } else {
       const key = r.category ? `${r.category_group} / ${r.category}` : '(uncategorized)';
       byCategory.set(key, (byCategory.get(key) ?? 0) - c);
       const who = r.payee || (r.transfer && `Transfer to ${r.transfer}`) || '(no payee)';
@@ -104,6 +135,7 @@ export function summarize(rows, { range, balances = [], pendingReview = 0 }) {
       else {
         if (c < 0) byPayee.set(who, (byPayee.get(who) ?? 0) - c);
         spending -= c;
+        month(r).spending -= c;
       }
     }
     if (!r.category) uncategorized++;
@@ -113,6 +145,7 @@ export function summarize(rows, { range, balances = [], pendingReview = 0 }) {
     from: range.from,
     to: range.to,
     period: range.label,
+    ...(filters && { filters }),
     transactions: rows.length,
     income: dollars(income),
     spending: dollars(spending),
@@ -121,6 +154,7 @@ export function summarize(rows, { range, balances = [], pendingReview = 0 }) {
     net: dollars(income - spending - saved),
     by_category: sorted(byCategory),
     top_payees: sorted(byPayee).slice(0, 15),
+    by_month: [...byMonth].sort(([a], [b]) => a.localeCompare(b)).map(([m, v]) => ({ month: m, income: dollars(v.income), spending: dollars(v.spending) })),
     uncategorized,
     pending_review: pendingReview,
     balances: balances.map((b) => ({ account: b.account, balance: dollars(b.balance), offbudget: !!b.offbudget })),
@@ -130,6 +164,7 @@ export function summarize(rows, { range, balances = [], pendingReview = 0 }) {
 export function summaryText(s) {
   const lines = [
     `Period: ${s.from} to ${s.to} (${s.period}), ${s.transactions} transaction(s)`,
+    ...(s.filters ? [`Only: ${s.filters}`] : []),
     `Income ${s.income} | Spending ${s.spending} | Saved ${s.saved} | Net ${s.net}`,
     `Uncategorized: ${s.uncategorized} | Waiting for review: ${s.pending_review}`,
     '',
@@ -138,6 +173,7 @@ export function summaryText(s) {
     '',
     'Top payees:',
     ...s.top_payees.map((p) => `  ${p.name}: ${p.amount}`),
+    ...(s.by_month.length > 1 ? ['', 'By month (income / spending):', ...s.by_month.map((m) => `  ${m.month}: ${m.income} / ${m.spending}`)] : []),
     '',
     'Account balances (today):',
     ...s.balances.map((b) => `  ${b.account}${b.offbudget ? ' (off budget)' : ''}: ${b.balance}`),
@@ -155,8 +191,15 @@ export function parseRequest(subject) {
   if (!m) return null;
   const command = m[1].toLowerCase();
   if (!['export', 'summary', 'scan', 'status', 'help'].includes(command)) return { command: 'help', params: {}, unknown: m[1] };
-  const args = m[2].trim().split(/\s+/).filter(Boolean);
+  // Filters come after the period: "category=Eating Out, Groceries account=Chase".
+  const parts = m[2].trim().split(/\s*(?=\b(?:category|account|payee)=)/i);
+  const filters = parts.filter((p) => /^(category|account|payee)=/i.test(p));
+  const args = parts.filter((p) => !filters.includes(p)).join(' ').split(/\s+/).filter(Boolean);
   const params = {};
+  for (const f of filters) {
+    const [, key, value] = f.match(/^(\w+)=(.*)$/s);
+    if (value.trim()) params[key.toLowerCase()] = value.trim();
+  }
   if (args.length >= 2 && ISO_DAY.test(args[0]) && ISO_DAY.test(args[1])) [params.from, params.to] = args;
   else if (args.length === 1 && ISO_DAY.test(args[0])) params.from = args[0];
   else if (args.length) params.period = args[0];
@@ -167,6 +210,8 @@ export const REQUEST_HELP = `Email yourself with one of these subjects (the body
   autopilot: export                    CSV of all transactions, month to date
   autopilot: export last-month         also ytd, last-year, last-30, or a month like 2026-09
   autopilot: export 2026-09-01 2026-09-30
+  autopilot: export ytd category=Eating Out, Groceries account=Chase payee=amazon
+                                       only those categories (or groups), accounts, payees
   autopilot: summary last-month        totals only, no CSV
   autopilot: scan                      run email/file import now
   autopilot: status                    last run, next run, reviews waiting`;
