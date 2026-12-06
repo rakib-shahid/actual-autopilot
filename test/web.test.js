@@ -27,6 +27,8 @@ test('a skipped transaction leaves the list but stays out of auto-categorizing',
   assert.ok(!resolvedNotes(reviewNote('no guess')).includes(REVIEW_TAG));
 });
 
+const json = { 'content-type': 'application/json' };
+
 async function withServer(opts, fn) {
   const calls = [];
   const api = {
@@ -65,11 +67,14 @@ test('web server serves the page and the JSON API', async () => {
     const page = await fetch(base + '/');
     assert.equal(page.status, 200);
     assert.match(await page.text(), /Actual Autopilot/);
-    assert.equal((await fetch(base + '/api/scan', { method: 'POST' })).status, 202);
-    const res = await fetch(base + '/api/inbox', { method: 'POST', body: JSON.stringify({ updates: [{ id: 't1', category_id: 'c1' }] }) });
+    assert.equal((await fetch(base + '/api/scan', { method: 'POST', headers: json })).status, 202);
+    const res = await fetch(base + '/api/inbox', { method: 'POST', headers: json, body: JSON.stringify({ updates: [{ id: 't1', category_id: 'c1' }] }) });
     assert.deepEqual(await res.json(), { saved: 1 });
-    assert.equal((await fetch(base + '/api/inbox', { method: 'POST', body: '{"updates": 5}' })).status, 400);
+    assert.equal((await fetch(base + '/api/inbox', { method: 'POST', headers: json, body: '{"updates": 5}' })).status, 400);
     assert.equal((await fetch(base + '/nope')).status, 404);
+    // A cross-site form or text/plain fetch can't change anything.
+    assert.equal((await fetch(base + '/api/scan', { method: 'POST' })).status, 415);
+    assert.equal((await fetch(base + '/api/settings', { method: 'POST', headers: { 'content-type': 'text/plain' }, body: '{"writeToActual":true}' })).status, 415);
     assert.deepEqual(calls, ['scan', [{ id: 't1', category_id: 'c1' }]]);
   });
 });
@@ -110,11 +115,11 @@ test('exports: CSV download, JSON and summary', async () => {
 test('settings and email-now endpoints', async () => {
   await withServer({}, async (base, calls) => {
     assert.deepEqual(await (await fetch(base + '/api/settings')).json(), { writeToActual: false });
-    const res = await fetch(base + '/api/settings', { method: 'POST', body: JSON.stringify({ writeToActual: true }) });
+    const res = await fetch(base + '/api/settings', { method: 'POST', headers: json, body: JSON.stringify({ writeToActual: true }) });
     assert.deepEqual(await res.json(), { writeToActual: true });
-    assert.equal((await fetch(base + '/api/settings', { method: 'POST', body: '{"writeToActual":"yes"}' })).status, 400);
-    assert.equal((await fetch(base + '/api/export/email?period=last-30&payee=amazon', { method: 'POST' })).status, 202);
-    assert.equal((await fetch(base + '/api/export/email?period=bad', { method: 'POST' })).status, 400);
+    assert.equal((await fetch(base + '/api/settings', { method: 'POST', headers: json, body: '{"writeToActual":"yes"}' })).status, 400);
+    assert.equal((await fetch(base + '/api/export/email?period=last-30&payee=amazon', { method: 'POST', headers: json })).status, 202);
+    assert.equal((await fetch(base + '/api/export/email?period=bad', { method: 'POST', headers: json })).status, 400);
     assert.deepEqual(calls, [{ writeToActual: true }, { emailed: { period: 'last-30', from: undefined, to: undefined, category: undefined, account: undefined, payee: 'amazon' } }]);
   });
 });

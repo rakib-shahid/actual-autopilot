@@ -56,6 +56,9 @@ export function startWebServer({ port, password, publicDir, api, log }) {
       return res.end('Password required');
     }
     const url = new URL(req.url, 'http://localhost');
+    // Another site can't send a JSON POST without a CORS preflight, which this
+    // server never allows, so changes only come from this page or scripts.
+    if (req.method === 'POST' && !/^application\/json\b/i.test(req.headers['content-type'] ?? '')) return send(res, 415, { error: 'content-type must be application/json' });
     try {
       if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
         return send(res, 200, indexHtml(), 'text/html; charset=utf-8');
